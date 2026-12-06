@@ -115,8 +115,8 @@ QUANT_ORDER: tuple[str, ...] = tuple(
 #: is 34 B / 32 values and q4_0 is 18 B / 32 values, not exactly 1 B and 0.5 B.
 KV_QUANTS: dict[str, tuple[float, str]] = {
     "f16": (2.0, "fp16"),
-    "q8_0": (34.0 / 32.0, "q8_0 (34 B per 32 values)"),
-    "q4_0": (18.0 / 32.0, "q4_0 (18 B per 32 values)"),
+    "q8_0": (34.0 / 32.0, "q8_0"),
+    "q4_0": (18.0 / 32.0, "q4_0"),
     "f32": (4.0, "fp32"),
 }
 
