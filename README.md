@@ -14,7 +14,7 @@ slow the split will be compared with a model that fits whole.
 
 ```console
 $ gguf-fit --preset qwen2.5-7b --vram 8 --bandwidth 120 --ram 32
-gguf-fit 0.1.2
+gguf-fit 0.1.3
 model    Qwen2.5-7B | 7.62B params | 28 layers | 4 KV heads x 128 | trained ctx 32,768
 budget   7.36 GiB of 8.00 GiB (8% headroom) | ctx 8,192 | KV fp16 | batch 1
 
@@ -36,6 +36,10 @@ offload   layers that fit in VRAM; the rest runs from host RAM (llama.cpp --n-gp
 tok/s     rows marked (ram) are split: VRAM layers at --bandwidth, the rest at 50 GB/s host RAM (override with --host-bandwidth), so they are far slower than the fully-in-VRAM figure
 best     Q6_K - 5.82 GiB weights, 0.44 GiB of the budget left
 ```
+
+The `50 GB/s` host figure is a mid-range default: dual-channel DDR4 desktops sit
+around 40 GB/s and DDR5 around 80-90 GB/s, so pass `--host-bandwidth` with your
+machine's real number when the `(ram)` and `offl tok/s` figures matter.
 
 Pure Python 3.9+, no required dependencies. Offline by default; the network is
 only used when you ask for `--hf`.
@@ -105,7 +109,7 @@ gguf-fit --preset qwen2.5-7b --vram 24 --ctx 32768 --quant Q4_K_M --bandwidth 27
 
 ```console
 $ gguf-fit --preset qwen2.5-7b --vram 24 --ctx 32768 --quant Q4_K_M --bandwidth 273
-gguf-fit 0.1.2
+gguf-fit 0.1.3
 model    Qwen2.5-7B | 7.62B params | 28 layers | 4 KV heads x 128 | trained ctx 32,768
 quant    Q4_K_M | 4.76 bits/weight | 4-bit K-quant, mixed - the usual default
 
@@ -125,7 +129,7 @@ quant    Q4_K_M | 4.76 bits/weight | 4-bit K-quant, mixed - the usual default
 
 ```console
 $ gguf-fit --list-presets
-gguf-fit 0.1.2 - 20 built-in presets
+gguf-fit 0.1.3 - 20 built-in presets
 
 name              params  layers  KV heads x dim  trained ctx
 qwen2.5-0.5b       0.49B      24          2 x 64       32,768
@@ -275,7 +279,7 @@ reach (`--ram`), and the decode speed you should expect from it:
 
 ```console
 $ gguf-fit --preset qwen2.5-7b --vram 4 --ctx 8192 --quant Q4_K_M --bandwidth 120 --ram 16
-gguf-fit 0.1.2
+gguf-fit 0.1.3
 model    Qwen2.5-7B | 7.62B params | 28 layers | 4 KV heads x 128 | trained ctx 32,768
 quant    Q4_K_M | 4.76 bits/weight | 4-bit K-quant, mixed - the usual default
 
@@ -314,7 +318,7 @@ file     stories15M-q4_0.gguf
          GGUF v3 | 0.02 GB on disk | 24.4M params | 0.02 GiB in tensors (6.01 bits/weight)
          tensor types Q8_0 53%, Q4_0 47%, F32 0% | detected Q4_0
 
-gguf-fit 0.1.2
+gguf-fit 0.1.3
 model    llama | 24.4M params | 6 layers | 6 KV heads x 48 | trained ctx 128
 note     weights from stories15M-q4_0.gguf
 quant    Q4_0 | 6.01 bits/weight | legacy 4-bit
@@ -364,7 +368,7 @@ sizing script:
 ```json
 {
   "tool": "gguf-fit",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "model": {
     "name": "qwen2.5-7b",
     "source": "preset",

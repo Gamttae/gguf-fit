@@ -12,7 +12,7 @@ then see which quantizations fit your VRAM or unified memory.
 
 from __future__ import annotations
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 from .estimator import (
     KV_QUANTS,
