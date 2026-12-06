@@ -55,14 +55,16 @@ you actually have, and tells you the largest context that still fits.
 
 ## Install
 
+The package is not on PyPI yet, so install it from the repository:
+
 ```console
-pip install gguf-fit
+pip install git+https://github.com/Gamttae/gguf-fit
 ```
 
 For an isolated CLI:
 
 ```console
-pipx install gguf-fit
+pipx install git+https://github.com/Gamttae/gguf-fit
 ```
 
 From a checkout:
