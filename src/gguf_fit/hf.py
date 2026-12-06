@@ -14,11 +14,12 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from . import __version__
 from .presets import ModelSpec
 
 __all__ = ["HFError", "estimate_params_from_config", "fetch_model_spec", "spec_from_config"]
 
-USER_AGENT = "gguf-fit/0.1.0 (+https://github.com/Gamttae/gguf-fit)"
+USER_AGENT = f"gguf-fit/{__version__} (+https://github.com/Gamttae/gguf-fit)"
 API_URL = "https://huggingface.co/api/models/{repo}"
 RAW_URL = "https://huggingface.co/{repo}/resolve/{revision}/config.json"
 DEFAULT_TIMEOUT = 20.0

@@ -20,6 +20,7 @@ __all__ = [
     "PRESETS",
     "ModelSpec",
     "embed_param_count",
+    "geometry_is_known",
     "get_preset",
     "list_presets",
     "normalize_name",
@@ -100,9 +101,16 @@ _PREFIX_LABELS = {
     "mistral": "Mistral",
 }
 
+_SPECIAL_LABELS = {
+    "qwen3-30b-a3b": "Qwen3-30B-A3B",
+}
+
 
 def pretty_name(name: str) -> str:
     """``qwen2.5-7b`` -> ``Qwen2.5-7B``; unknown prefixes keep their text."""
+    special = _SPECIAL_LABELS.get(name.lower())
+    if special is not None:
+        return special
     parts = name.split("-")
     if not parts:
         return name
@@ -171,6 +179,22 @@ PRESETS: dict[str, ModelSpec] = {
     "qwen3-8b": _spec("qwen3-8b", 8_190_735_360, 36, 32, 8, 128, 4096, 12288, 151936, 40960),
     "qwen3-14b": _spec("qwen3-14b", 14_768_307_200, 40, 40, 8, 128, 5120, 17408, 151936, 40960),
     "qwen3-32b": _spec("qwen3-32b", 32_762_123_264, 64, 64, 8, 128, 5120, 25600, 151936, 40960),
+    "qwen3-30b-a3b": _spec(
+        "qwen3-30b-a3b",
+        30_532_122_624,
+        48,
+        32,
+        4,
+        128,
+        2048,
+        6144,
+        151936,
+        40960,
+        note=(
+            "MoE: 128 experts, 8 active per token - weights count every expert, "
+            "so decode reads far less per token than the size suggests"
+        ),
+    ),
     # --- Llama 3.x ----------------------------------------------------------
     "llama3.1-8b": _spec("llama3.1-8b", 8_030_261_248, 32, 32, 8, 128, 4096, 14336, 128256, 131072),
     "llama3.2-3b": _spec("llama3.2-3b", 3_212_749_824, 28, 24, 8, 128, 3072, 8192, 128256, 131072),
@@ -299,6 +323,7 @@ def _alias_table() -> dict[str, str]:
     table["llama3-70b"] = "llama3.3-70b"
     table["llama-3-70b"] = "llama3.3-70b"
     table["qwen2.5-coder-7b"] = "qwen2.5-7b"
+    table["qwen3-30b"] = "qwen3-30b-a3b"
     return table
 
 
@@ -321,6 +346,25 @@ def get_preset(name: str) -> ModelSpec | None:
 def list_presets() -> list[ModelSpec]:
     """Presets in a stable, human-friendly order."""
     return [PRESETS[name] for name in PRESETS]
+
+
+def geometry_is_known(params_b: float) -> bool:
+    """True when ``params_b`` matches a size with real layer/head geometry.
+
+    Used by ``--params``: a round size the generic table was built for (7B,
+    32B, 70B) or a checkpoint whose preset is within 2% (7.6B, 8B) uses a shape
+    that was meant for it. 13B, 11B, 24B and the like borrow the nearest shape,
+    so the KV cache and scratch are estimates and the CLI says so.
+    """
+    if params_b <= 0:
+        return False
+    for shape in GENERIC_SHAPES:
+        if abs(shape.params_b - params_b) <= 0.01 * params_b:
+            return True
+    for spec in PRESETS.values():
+        if abs(spec.params_b - params_b) <= 0.02 * params_b:
+            return True
+    return False
 
 
 def embed_param_count(spec: ModelSpec) -> float:

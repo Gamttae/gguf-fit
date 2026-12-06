@@ -48,6 +48,7 @@ __all__ = [
     "kv_bytes_per_token",
     "kv_cache_bytes",
     "max_context",
+    "partial_offload",
     "runtime_overhead_bytes",
     "weights_bytes",
 ]
@@ -268,10 +269,26 @@ class QuantEstimate:
     context_beyond_trained: bool
     tokens_per_sec: float | None
     weights_measured: bool = False
+    #: Layers that fit on the GPU when the whole model does not; ``None`` when
+    #: the model fits (or the spec has no layers). See :func:`partial_offload`.
+    gpu_layers: int | None = None
+    #: RAM needed for the layers left on the host, in bytes. ``None`` alongside
+    #: ``gpu_layers``.
+    host_bytes: int | None = None
 
     @property
     def total_bytes(self) -> int:
         return self.educated_total
+
+    @property
+    def host_gib(self) -> float | None:
+        return None if self.host_bytes is None else self.host_bytes / 2**30
+
+    @property
+    def gpu_gib(self) -> float | None:
+        if self.host_bytes is None:
+            return None
+        return (self.educated_total - self.host_bytes) / 2**30
 
     @property
     def weights_gib(self) -> float:
@@ -346,6 +363,43 @@ def max_context(
     return (low // 256) * 256
 
 
+def partial_offload(
+    spec: ModelSpec,
+    weights: int,
+    kv: int,
+    overhead: int,
+    assumptions: Assumptions,
+) -> tuple[int, int] | None:
+    """Layers that fit on the GPU, and the RAM left for the rest.
+
+    ``llama.cpp --n-gpu-layers N`` keeps N transformer blocks in VRAM and runs
+    the rest from system RAM, which is how a 27B model runs on an 8 GB card. The
+    estimate treats the weights, KV cache and scratch as spread evenly over the
+    ``layers + 1`` blocks (the extra one is the input embedding / output head,
+    which stays on the host), so one number — bytes per block — answers how many
+    blocks the budget holds.
+
+    Returns ``(gpu_layers, host_bytes)``, or ``None`` when the whole model fits
+    the VRAM budget anyway (no offload needed) or the spec has no layers.
+    ``host_bytes`` is what the host must hold: the weights, KV cache and scratch
+    of the blocks that were not offloaded.
+    """
+    if spec.layers <= 0:
+        return None
+    total = weights + kv + overhead
+    if total <= assumptions.vram_bytes:
+        return None
+
+    per_layer = weights / (spec.layers + 1) + kv / spec.layers + overhead / spec.layers
+    if per_layer <= 0:
+        return None
+
+    gpu_layers = int(assumptions.budget_bytes // per_layer)
+    gpu_layers = max(0, min(spec.layers, gpu_layers))
+    offloaded = min(total, round(gpu_layers * per_layer))
+    return gpu_layers, total - offloaded
+
+
 def evaluate(
     spec: ModelSpec,
     quant: str,
@@ -363,17 +417,21 @@ def evaluate(
     )
     total = weight_bytes + kv_bytes + overhead
     limit = max_context(spec, quant, assumptions, weights=weight_bytes)
+    status = _status(total, assumptions)
+    offload = partial_offload(spec, weight_bytes, kv_bytes, overhead, assumptions)
     return QuantEstimate(
         quant=quant,
         weights=weight_bytes,
         kv=kv_bytes,
         overhead=overhead,
         educated_total=total,
-        status=_status(total, assumptions),
+        status=status,
         max_context=limit,
         context_beyond_trained=limit > spec.context_length,
         tokens_per_sec=_tokens_per_sec(weight_bytes, assumptions.bandwidth_gbs),
         weights_measured=measured,
+        gpu_layers=None if offload is None else offload[0],
+        host_bytes=None if offload is None else offload[1],
     )
 
 

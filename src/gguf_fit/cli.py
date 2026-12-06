@@ -25,7 +25,7 @@ from .estimator import (
 )
 from .gguf_reader import GGUFError, GGUFInfo, read_gguf
 from .hf import HFError, fetch_model_spec
-from .presets import ModelSpec, get_preset, list_presets, spec_from_params
+from .presets import ModelSpec, geometry_is_known, get_preset, list_presets, spec_from_params
 
 PROG = "gguf-fit"
 
@@ -321,10 +321,21 @@ def render_table(
         )
     lines.append("")
 
-    headers = ["quant", "weights", "kv cache", "scratch", "total", "status", "max ctx", "tok/s"]
+    headers = [
+        "quant",
+        "weights",
+        "kv cache",
+        "scratch",
+        "total",
+        "status",
+        "offload",
+        "max ctx",
+        "tok/s",
+    ]
     body: list[list[str]] = []
     any_beyond = False
     any_measured = False
+    any_offload = False
     for row in rows:
         limit = "-" if row.max_context == 0 else _fmt_int(row.max_context)
         if row.context_beyond_trained:
@@ -332,6 +343,8 @@ def render_table(
             any_beyond = True
         if row.weights_measured:
             any_measured = True
+        if row.gpu_layers is not None:
+            any_offload = True
         body.append(
             [
                 row.quant + ("*" if row.weights_measured else ""),
@@ -340,6 +353,7 @@ def render_table(
                 _fmt_gib(row.overhead),
                 _fmt_gib(row.total_bytes),
                 row.status,
+                "-" if row.gpu_layers is None else f"{row.gpu_layers}/{spec.layers}",
                 limit,
                 _fmt_speed(row.tokens_per_sec),
             ]
@@ -351,6 +365,11 @@ def render_table(
         notes.append("* max ctx is beyond the trained context; it needs RoPE scaling, not memory")
     if any_measured:
         notes.append("* weight size taken from the local file's tensor table")
+    if any_offload:
+        notes.append(
+            "offload   layers that fit in VRAM; the rest runs from host RAM "
+            "(llama.cpp --n-gpu-layers)"
+        )
     chosen = best_fit(rows)
     if chosen is not None:
         spare = _gib(assumptions.budget_bytes - chosen.total_bytes)
@@ -363,10 +382,16 @@ def render_table(
     else:
         smallest = rows[-1]
         notes.append(
-            f"best     nothing fits - the smallest option ({smallest.quant}) needs "
+            f"best     nothing fits fully - the smallest option ({smallest.quant}) needs "
             f"{_gib(smallest.total_bytes):.2f} GiB; lower --ctx, try --kv-quant q8_0, "
-            "reserve less with --headroom, or offload layers to CPU"
+            "reserve less with --headroom, or run part of it from host RAM"
         )
+        if smallest.gpu_layers is not None and smallest.host_gib is not None:
+            notes.append(
+                f"offload   {smallest.quant}: {smallest.gpu_layers}/{spec.layers} layers in VRAM, "
+                f"{smallest.host_gib:.2f} GiB in host RAM (llama.cpp --n-gpu-layers "
+                f"{smallest.gpu_layers})"
+            )
     lines.append("")
     lines.extend(notes)
     return "\n".join(lines)
@@ -410,6 +435,13 @@ def render_detail(spec: ModelSpec, assumptions: Assumptions, row: QuantEstimate)
         detail = f"over budget by {abs(spare):.2f} GiB"
     lines.append(f"  verdict    {row.status:<8} {detail}")
 
+    if row.gpu_layers is not None and row.host_gib is not None:
+        lines.append(
+            f"  offload    {row.gpu_layers}/{spec.layers} layers in VRAM "
+            f"({row.gpu_gib:.2f} GiB), {row.host_gib:.2f} GiB in host RAM "
+            f"(llama.cpp --n-gpu-layers {row.gpu_layers})"
+        )
+
     if row.max_context == 0:
         lines.append("  max ctx    none - the weights alone do not fit")
     else:
@@ -446,6 +478,7 @@ def render_presets() -> str:
             "",
             "notes    gemma3-* keep only 1,024 tokens of KV in 5 of every 6 layers",
             "         gemma3-27b's parameter count includes its vision tower",
+            "         qwen3-30b-a3b is MoE: 128 experts, 8 active; weights count every expert",
             "         use --hf or --gguf for a specific checkpoint's real numbers",
         ]
     )
@@ -493,7 +526,17 @@ def _assumptions_payload(assumptions: Assumptions) -> dict[str, Any]:
     }
 
 
-def _row_payload(row: QuantEstimate) -> dict[str, Any]:
+def _row_payload(row: QuantEstimate, spec: ModelSpec) -> dict[str, Any]:
+    offload: dict[str, Any] | None = None
+    if row.gpu_layers is not None and row.host_bytes is not None:
+        offload = {
+            "gpu_layers": row.gpu_layers,
+            "total_layers": spec.layers,
+            "gpu_bytes": row.total_bytes - row.host_bytes,
+            "gpu_gib": round(row.gpu_gib or 0.0, 4),
+            "host_bytes": row.host_bytes,
+            "host_gib": round(row.host_gib or 0.0, 4),
+        }
     return {
         "quant": row.quant,
         "bits_per_weight": row.bits_per_weight,
@@ -506,6 +549,7 @@ def _row_payload(row: QuantEstimate) -> dict[str, Any]:
         "total_bytes": row.total_bytes,
         "total_gib": round(_gib(row.total_bytes), 4),
         "status": row.status,
+        "offload": offload,
         "max_context": row.max_context,
         "max_context_beyond_trained": row.context_beyond_trained,
         "tokens_per_sec": None if row.tokens_per_sec is None else round(row.tokens_per_sec, 2),
@@ -526,7 +570,7 @@ def build_payload(
         "version": __version__,
         "model": _model_payload(spec),
         "assumptions": _assumptions_payload(assumptions),
-        "quants": [_row_payload(row) for row in rows],
+        "quants": [_row_payload(row, spec) for row in rows],
         "best_fit": chosen.quant if chosen else None,
     }
     if info is not None:
@@ -576,6 +620,15 @@ def _resolve_spec(
             head_dim=args.head_dim,
             trained_ctx=args.trained_ctx,
         )
+        geometry_given = bool(args.layers and args.kv_heads and args.head_dim)
+        if not geometry_given and not geometry_is_known(args.params):
+            print(
+                f"{PROG}: warning: {args.params:g}B is not a known model size; its layer and "
+                "head geometry comes from the nearest generic shape, so the KV cache and "
+                "scratch are approximate. Pass --layers/--kv-heads/--head-dim, or use --hf or "
+                "--gguf for exact numbers.",
+                file=sys.stderr,
+            )
     else:
         parser.error("choose a model with --preset, --params, --hf or --gguf")
 

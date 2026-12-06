@@ -12,6 +12,8 @@ then see which quantizations fit your VRAM or unified memory.
 
 from __future__ import annotations
 
+__version__ = "0.1.1"
+
 from .estimator import (
     KV_QUANTS,
     QUANT_ORDER,
@@ -23,14 +25,13 @@ from .estimator import (
     evaluate,
     kv_cache_bytes,
     max_context,
+    partial_offload,
     runtime_overhead_bytes,
     weights_bytes,
 )
 from .gguf_reader import GGUFError, GGUFInfo, read_gguf
 from .hf import HFError, fetch_model_spec
-from .presets import ModelSpec, get_preset, list_presets, spec_from_params
-
-__version__ = "0.1.0"
+from .presets import ModelSpec, geometry_is_known, get_preset, list_presets, spec_from_params
 
 __all__ = [
     "KV_QUANTS",
@@ -47,10 +48,12 @@ __all__ = [
     "compare",
     "evaluate",
     "fetch_model_spec",
+    "geometry_is_known",
     "get_preset",
     "kv_cache_bytes",
     "list_presets",
     "max_context",
+    "partial_offload",
     "read_gguf",
     "runtime_overhead_bytes",
     "spec_from_params",

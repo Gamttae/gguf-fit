@@ -13,6 +13,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -41,6 +42,7 @@ from gguf_fit.hf import HFError, fetch_model_spec, spec_from_config
 from gguf_fit.presets import (
     PRESETS,
     embed_param_count,
+    geometry_is_known,
     get_preset,
     list_presets,
     pretty_name,
@@ -518,6 +520,60 @@ class TestFit(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 
 
+class TestOffload(unittest.TestCase):
+    """Partial GPU offload for a quantization that does not fit VRAM whole."""
+
+    def setUp(self):
+        self.spec = get_preset("qwen2.5-7b")
+
+    def test_reports_layers_that_fit_and_host_ram(self):
+        assumptions = Assumptions(vram_gib=4, ctx=8192)
+        row = evaluate(self.spec, "Q4_K_M", assumptions)
+        self.assertEqual(row.status, "OOM")
+        self.assertIsNotNone(row.gpu_layers)
+        assert row.gpu_layers is not None and row.host_gib is not None
+        self.assertGreater(row.gpu_layers, 0)
+        self.assertLess(row.gpu_layers, self.spec.layers)
+        # The GPU part stays inside the budget, and the two parts add up.
+        self.assertLessEqual(row.gpu_gib or 0.0, assumptions.budget_gib + 0.01)
+        self.assertAlmostEqual((row.gpu_gib or 0.0) + row.host_gib, row.total_gib, places=6)
+        # The host only holds the layers that were not offloaded.
+        self.assertGreater(row.host_bytes or 0, 0)
+        self.assertLess(row.host_bytes or 0, row.total_bytes)
+
+    def test_no_offload_when_the_model_fits(self):
+        row = evaluate(self.spec, "Q4_K_M", Assumptions(vram_gib=24, ctx=8192))
+        self.assertEqual(row.status, "FIT")
+        self.assertIsNone(row.gpu_layers)
+        self.assertIsNone(row.host_bytes)
+        self.assertIsNone(row.host_gib)
+
+    def test_zero_layers_when_not_even_one_fits(self):
+        assumptions = Assumptions(vram_gib=0.1, ctx=8192)
+        row = evaluate(self.spec, "Q4_K_M", assumptions)
+        self.assertEqual(row.gpu_layers, 0)
+        self.assertEqual(row.host_bytes, row.total_bytes)
+
+    def test_more_vram_offloads_more_layers(self):
+        small = evaluate(self.spec, "Q4_K_M", Assumptions(vram_gib=3, ctx=8192))
+        large = evaluate(self.spec, "Q4_K_M", Assumptions(vram_gib=5, ctx=8192))
+        assert small.gpu_layers is not None and large.gpu_layers is not None
+        self.assertGreater(large.gpu_layers, small.gpu_layers)
+        assert small.host_bytes is not None and large.host_bytes is not None
+        self.assertLess(large.host_bytes, small.host_bytes)
+
+    def test_offload_scales_with_context(self):
+        short = evaluate(self.spec, "Q4_K_M", Assumptions(vram_gib=4, ctx=2048))
+        long = evaluate(self.spec, "Q4_K_M", Assumptions(vram_gib=4, ctx=32768))
+        assert short.gpu_layers is not None and long.gpu_layers is not None
+        self.assertGreater(short.gpu_layers, long.gpu_layers)
+
+    def test_zero_layer_spec_has_no_offload(self):
+        flat = replace(get_preset("qwen2.5-7b"), layers=0)
+        row = evaluate(flat, "Q4_K_M", Assumptions(vram_gib=1, ctx=1))
+        self.assertIsNone(row.gpu_layers)
+
+
 class TestPresets(unittest.TestCase):
     def test_lookup_and_aliases(self):
         self.assertEqual(get_preset("qwen2.5-7b").name, "qwen2.5-7b")
@@ -541,6 +597,35 @@ class TestPresets(unittest.TestCase):
         names = [spec.name for spec in list_presets()]
         self.assertEqual(len(names), len(PRESETS))
         self.assertIn("qwen3-32b", names)
+        self.assertIn("qwen3-30b-a3b", names)
+        self.assertEqual(len(names), 20)
+
+    def test_moe_preset(self):
+        spec = get_preset("qwen3-30b-a3b")
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec.layers, 48)
+        self.assertEqual(spec.kv_heads, 4)
+        self.assertEqual(spec.head_dim, 128)
+        self.assertEqual(spec.hidden, 2048)
+        self.assertEqual(spec.context_length, 40960)
+        self.assertAlmostEqual(spec.params_b, 30.53, places=2)
+        self.assertIn("MoE", spec.note)
+        self.assertEqual(spec.display, "Qwen3-30B-A3B")
+        # A 30B MoE still stores every expert: Q4_K_M is roughly 17 GiB.
+        weights = weights_bytes(spec, "Q4_K_M") / 2**30
+        self.assertGreater(weights, 16.0)
+        self.assertLess(weights, 19.0)
+
+    def test_moe_aliases(self):
+        self.assertEqual(get_preset("qwen3-30b").name, "qwen3-30b-a3b")
+        self.assertEqual(get_preset("Qwen3-30B-A3B").name, "qwen3-30b-a3b")
+
+    def test_geometry_is_known(self):
+        for size in (0.5, 1.5, 3, 7, 7.6, 8, 14, 27, 30, 32, 70):
+            self.assertTrue(geometry_is_known(size), f"{size}B should be known")
+        for size in (11, 13, 24, 40):
+            self.assertFalse(geometry_is_known(size), f"{size}B should be arbitrary")
+        self.assertFalse(geometry_is_known(0))
 
     def test_every_preset_is_consistent(self):
         for spec in list_presets():
@@ -574,6 +659,7 @@ class TestPresets(unittest.TestCase):
         self.assertEqual(pretty_name("llama3.3-70b"), "Llama-3.3-70B")
         self.assertEqual(pretty_name("gemma3-27b"), "Gemma-3-27B")
         self.assertEqual(pretty_name("mistral-nemo-12b"), "Mistral-Nemo-12B")
+        self.assertEqual(pretty_name("qwen3-30b-a3b"), "Qwen3-30B-A3B")
         self.assertEqual(get_preset("qwen2.5-7b").display, "Qwen2.5-7B")
 
 
@@ -938,6 +1024,68 @@ class TestCLI(GGUFTestCase):
         self.assertIn("kv cache", out)
         self.assertIn("verdict", out)
         self.assertIn("est tok/s", out)
+
+    def test_table_shows_partial_offload(self):
+        code, out, _ = self.run_cli(["--preset", "qwen2.5-7b", "--vram", "4"])
+        self.assertEqual(code, 0)
+        self.assertIn("offload", out)
+        self.assertRegex(out, r"\d+/28")
+        self.assertIn("host RAM", out)
+
+    def test_detail_shows_partial_offload(self):
+        code, out, _ = self.run_cli(["--preset", "qwen2.5-7b", "--vram", "4", "--quant", "Q4_K_M"])
+        self.assertEqual(code, 0)
+        self.assertIn("layers in VRAM", out)
+        self.assertIn("--n-gpu-layers", out)
+        self.assertIn("host RAM", out)
+
+    def test_json_has_offload_details(self):
+        code, out, _ = self.run_cli(["--preset", "qwen2.5-7b", "--vram", "4", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        row = next(item for item in payload["quants"] if item["quant"] == "Q4_K_M")
+        offload = row["offload"]
+        self.assertIsNotNone(offload)
+        self.assertEqual(offload["total_layers"], 28)
+        self.assertGreater(offload["gpu_layers"], 0)
+        self.assertLess(offload["gpu_layers"], 28)
+        self.assertGreater(offload["host_gib"], 0)
+        self.assertAlmostEqual(offload["gpu_gib"] + offload["host_gib"], row["total_gib"], places=3)
+
+    def test_fitting_quants_have_no_offload(self):
+        code, out, _ = self.run_cli(["--preset", "qwen2.5-7b", "--vram", "24", "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertTrue(all(item["offload"] is None for item in payload["quants"]))
+
+    def test_arbitrary_params_size_warns(self):
+        code, _, err = self.run_cli(["--params", "13B", "--vram", "24"])
+        self.assertEqual(code, 0)
+        self.assertIn("not a known model size", err)
+        self.assertIn("--layers", err)
+
+    def test_known_params_size_does_not_warn(self):
+        code, _, err = self.run_cli(["--params", "7B", "--vram", "24"])
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+
+    def test_params_warning_is_silent_when_geometry_is_given(self):
+        code, _, err = self.run_cli(
+            [
+                "--params",
+                "13B",
+                "--vram",
+                "24",
+                "--layers",
+                "40",
+                "--kv-heads",
+                "8",
+                "--head-dim",
+                "128",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
 
     def test_detail_json_has_single_row(self):
         code, out, _ = self.run_cli(
