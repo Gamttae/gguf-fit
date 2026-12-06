@@ -48,6 +48,8 @@ __all__ = [
     "kv_bytes_per_token",
     "kv_cache_bytes",
     "max_context",
+    "max_context_offload",
+    "offload_tokens_per_sec",
     "partial_offload",
     "runtime_overhead_bytes",
     "weights_bytes",
@@ -57,8 +59,14 @@ STATUS_FIT = "FIT"
 STATUS_TIGHT = "TIGHT"
 STATUS_OOM = "OOM"
 
-#: Decode speed reaches roughly this share of peak memory bandwidth in llama.cpp.
+#: Decode speed reaches roughly this share of peak GPU memory bandwidth in llama.cpp.
 DECODE_EFFICIENCY = 0.70
+#: The same share for layers streamed from host RAM, where llama.cpp is further
+#: from the peak (dequantization and copies on the CPU side cost more).
+HOST_DECODE_EFFICIENCY = 0.55
+#: Host RAM bandwidth assumed for offloaded layers when none is given (GB/s):
+#: dual-channel DDR5-5600 reaches about 90 GB/s peak, a mainstream DDR4 kit 50.
+DEFAULT_HOST_BANDWIDTH_GBS = 50.0
 #: A context length is never reported beyond this, even on huge machines.
 MAX_CONTEXT_CAP = 1_048_576
 #: Compute-buffer heuristic constants (GiB unless noted).
@@ -215,6 +223,8 @@ class Assumptions:
     bandwidth_gbs: float | None = None
     overhead_gib: float | None = None
     ubatch: int = 512
+    host_bandwidth_gbs: float | None = None
+    ram_gib: float | None = None
 
     def __post_init__(self) -> None:
         if self.vram_gib <= 0:
@@ -231,6 +241,10 @@ class Assumptions:
             )
         if self.bandwidth_gbs is not None and self.bandwidth_gbs <= 0:
             raise ValueError("bandwidth must be positive")
+        if self.host_bandwidth_gbs is not None and self.host_bandwidth_gbs <= 0:
+            raise ValueError("host bandwidth must be positive")
+        if self.ram_gib is not None and self.ram_gib <= 0:
+            raise ValueError("RAM size must be positive")
 
     @property
     def vram_bytes(self) -> int:
@@ -248,6 +262,22 @@ class Assumptions:
     @property
     def kv_bytes_per_element(self) -> float:
         return KV_QUANTS[self.kv_quant][0]
+
+    @property
+    def ram_bytes(self) -> int | None:
+        """Installed system RAM in bytes, or ``None`` when it was not given."""
+        return None if self.ram_gib is None else round(self.ram_gib * 2**30)
+
+    @property
+    def ram_budget_bytes(self) -> int | None:
+        """System RAM left for model layers after the same headroom reserve."""
+        ram = self.ram_bytes
+        return None if ram is None else int(ram * (1.0 - self.headroom))
+
+    @property
+    def effective_host_bandwidth_gbs(self) -> float:
+        """Host RAM bandwidth used for offloaded layers (the default when unset)."""
+        return self.host_bandwidth_gbs or DEFAULT_HOST_BANDWIDTH_GBS
 
 
 def budget_bytes(vram_gib: float, headroom: float = 0.08) -> int:
@@ -275,6 +305,14 @@ class QuantEstimate:
     #: RAM needed for the layers left on the host, in bytes. ``None`` alongside
     #: ``gpu_layers``.
     host_bytes: int | None = None
+    #: Decode speed floor when ``gpu_layers`` layers run on the GPU and the rest
+    #: from host RAM: the GPU part streams at ``bandwidth_gbs`` and the host part
+    #: at the host RAM bandwidth. ``None`` without ``bandwidth_gbs`` or offload.
+    tokens_per_sec_offload: float | None = None
+    #: Largest context the model can run with this split, limited by VRAM (GPU
+    #: layers) and system RAM (host layers). ``None`` when ``ram_gib`` was not
+    #: given; 0 when even the weights do not fit the two together.
+    max_context_offload: int | None = None
 
     @property
     def total_bytes(self) -> int:
@@ -400,6 +438,90 @@ def partial_offload(
     return gpu_layers, total - offloaded
 
 
+def offload_tokens_per_sec(
+    gpu_bytes: int, host_bytes: int, assumptions: Assumptions
+) -> float | None:
+    """Decode-speed floor for a split model: GPU part by VRAM, rest by host RAM.
+
+    One token reads every weight once, so the time per token is the GPU part
+    divided by the GPU bandwidth plus the host part divided by the host RAM
+    bandwidth (each scaled by the share of peak llama.cpp reaches).  The host
+    term dominates as soon as a handful of layers stay in RAM, which is why a
+    partial offload is several times slower than the same model fully in VRAM.
+    ``None`` without ``bandwidth_gbs`` or without any bytes on the GPU side.
+    """
+    if not assumptions.bandwidth_gbs or gpu_bytes <= 0:
+        return None
+    seconds = gpu_bytes / (assumptions.bandwidth_gbs * 1e9 * DECODE_EFFICIENCY)
+    if host_bytes > 0:
+        seconds += host_bytes / (
+            assumptions.effective_host_bandwidth_gbs * 1e9 * HOST_DECODE_EFFICIENCY
+        )
+    if seconds <= 0:
+        return None
+    return 1.0 / seconds
+
+
+def _context_split(
+    spec: ModelSpec, weights: int, ctx: int, assumptions: Assumptions
+) -> tuple[int, int, int]:
+    """``(gpu_layers, gpu_bytes, host_bytes)`` at ``ctx`` for a possibly split model."""
+    kv = kv_cache_bytes(spec, ctx, assumptions.kv_quant, assumptions.batch)
+    overhead = runtime_overhead_bytes(spec, ctx, assumptions.ubatch, assumptions.overhead_gib)
+    total = weights + kv + overhead
+    if spec.layers <= 0:
+        return 0, total, 0
+    if total <= assumptions.vram_bytes:
+        return spec.layers, total, 0
+    per_layer = weights / (spec.layers + 1) + kv / spec.layers + overhead / spec.layers
+    if per_layer <= 0:
+        return 0, 0, total
+    gpu_layers = int(assumptions.budget_bytes // per_layer)
+    gpu_layers = max(0, min(spec.layers, gpu_layers))
+    gpu_bytes = min(total, round(gpu_layers * per_layer))
+    return gpu_layers, gpu_bytes, total - gpu_bytes
+
+
+def max_context_offload(
+    spec: ModelSpec,
+    quant: str,
+    assumptions: Assumptions,
+    weights: int | None = None,
+) -> int | None:
+    """Largest context a partially offloaded model can run, or ``None``.
+
+    The whole-model :func:`max_context` gives up as soon as the weights alone
+    exceed the VRAM budget, which is exactly the case where offload matters.  With
+    ``--ram`` given, this grows the context until either the GPU layers fill the
+    VRAM budget or the host layers fill the system RAM (after the same headroom),
+    treating the KV cache as spread over the layers like the weights.  Requires at
+    least one layer on the GPU, and is capped and rounded like :func:`max_context`.
+    """
+    ram_budget = assumptions.ram_budget_bytes
+    if ram_budget is None or spec.layers <= 1:
+        return None
+    weight_bytes = weights_bytes(spec, quant, measured=weights)
+
+    def fits(ctx: int) -> bool:
+        gpu_layers, gpu_bytes, host_bytes = _context_split(spec, weight_bytes, ctx, assumptions)
+        return (
+            gpu_layers >= 1 and gpu_bytes <= assumptions.budget_bytes and host_bytes <= ram_budget
+        )
+
+    if not fits(0):
+        return 0
+    if fits(MAX_CONTEXT_CAP):
+        return MAX_CONTEXT_CAP
+    low, high = 0, MAX_CONTEXT_CAP
+    while low < high:
+        mid = (low + high + 1) // 2
+        if fits(mid):
+            low = mid
+        else:
+            high = mid - 1
+    return (low // 256) * 256
+
+
 def evaluate(
     spec: ModelSpec,
     quant: str,
@@ -419,6 +541,14 @@ def evaluate(
     limit = max_context(spec, quant, assumptions, weights=weight_bytes)
     status = _status(total, assumptions)
     offload = partial_offload(spec, weight_bytes, kv_bytes, overhead, assumptions)
+    gpu_layers = None if offload is None else offload[0]
+    host_bytes = None if offload is None else offload[1]
+    split_speed: float | None = None
+    split_context: int | None = None
+    if gpu_layers is not None and host_bytes is not None:
+        gpu_bytes = total - host_bytes
+        split_speed = offload_tokens_per_sec(gpu_bytes, host_bytes, assumptions)
+        split_context = max_context_offload(spec, quant, assumptions, weights=weight_bytes)
     return QuantEstimate(
         quant=quant,
         weights=weight_bytes,
@@ -430,8 +560,10 @@ def evaluate(
         context_beyond_trained=limit > spec.context_length,
         tokens_per_sec=_tokens_per_sec(weight_bytes, assumptions.bandwidth_gbs),
         weights_measured=measured,
-        gpu_layers=None if offload is None else offload[0],
-        host_bytes=None if offload is None else offload[1],
+        gpu_layers=gpu_layers,
+        host_bytes=host_bytes,
+        tokens_per_sec_offload=split_speed,
+        max_context_offload=split_context,
     )
 
 

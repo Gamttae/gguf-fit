@@ -32,6 +32,7 @@ PROG = "gguf-fit"
 EPILOG = """\
 examples:
   gguf-fit --preset qwen2.5-7b --vram 24
+  gguf-fit --preset qwen2.5-7b --vram 8 --bandwidth 120 --ram 32
   gguf-fit --params 32B --vram 48 --ctx 32768 --kv-quant q8_0
   gguf-fit --hf Qwen/Qwen3-8B --vram 24 --bandwidth 273
   gguf-fit --gguf ~/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf --vram 16
@@ -187,6 +188,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="memory bandwidth in GB/s, adds an estimated decode speed column",
     )
     parser.add_argument(
+        "--host-bandwidth",
+        type=_positive_float,
+        metavar="GBPS",
+        help=(
+            "system RAM bandwidth in GB/s for layers left in RAM "
+            "(default: 50, dual-channel DDR4/DDR5 class)"
+        ),
+    )
+    parser.add_argument(
+        "--ram",
+        type=_positive_float,
+        metavar="GB",
+        help=(
+            "system RAM in GiB; lets the table give a max context for partially offloaded rows too"
+        ),
+    )
+    parser.add_argument(
         "--overhead",
         type=_positive_float,
         metavar="GB",
@@ -336,15 +354,35 @@ def render_table(
     any_beyond = False
     any_measured = False
     any_offload = False
+    any_offload_speed = False
+    offload_ctx_without_ram = False
     for row in rows:
-        limit = "-" if row.max_context == 0 else _fmt_int(row.max_context)
-        if row.context_beyond_trained:
-            limit += "*"
-            any_beyond = True
+        offloaded = row.gpu_layers is not None
+        if offloaded:
+            any_offload = True
+            if row.max_context_offload is None:
+                offload_ctx_without_ram = True
+                limit = "-"
+            elif row.max_context_offload == 0:
+                limit = "-"
+            else:
+                limit = _fmt_int(row.max_context_offload) + " (ram)"
+                if row.max_context_offload > spec.context_length:
+                    limit += "*"
+                    any_beyond = True
+            if row.tokens_per_sec_offload is not None:
+                any_offload_speed = True
+                speed = f"~{_fmt_speed(row.tokens_per_sec_offload)} (ram)"
+            else:
+                speed = "-"
+        else:
+            limit = "-" if row.max_context == 0 else _fmt_int(row.max_context)
+            if row.context_beyond_trained:
+                limit += "*"
+                any_beyond = True
+            speed = _fmt_speed(row.tokens_per_sec)
         if row.weights_measured:
             any_measured = True
-        if row.gpu_layers is not None:
-            any_offload = True
         body.append(
             [
                 row.quant + ("*" if row.weights_measured else ""),
@@ -355,7 +393,7 @@ def render_table(
                 row.status,
                 "-" if row.gpu_layers is None else f"{row.gpu_layers}/{spec.layers}",
                 limit,
-                _fmt_speed(row.tokens_per_sec),
+                speed,
             ]
         )
     lines.extend(_table(body, headers))
@@ -369,6 +407,18 @@ def render_table(
         notes.append(
             "offload   layers that fit in VRAM; the rest runs from host RAM "
             "(llama.cpp --n-gpu-layers)"
+        )
+    if any_offload_speed:
+        notes.append(
+            "tok/s     rows marked (ram) are split: VRAM layers at --bandwidth, the "
+            f"rest at {assumptions.effective_host_bandwidth_gbs:g} GB/s host RAM "
+            "(override with --host-bandwidth), so they are far slower than the "
+            "fully-in-VRAM figure"
+        )
+    if offload_ctx_without_ram:
+        notes.append(
+            "max ctx   for offloaded rows needs --ram <GiB> (system RAM available to "
+            "the model); without it only the fully-in-VRAM context is known"
         )
     chosen = best_fit(rows)
     if chosen is not None:
@@ -442,8 +492,32 @@ def render_detail(spec: ModelSpec, assumptions: Assumptions, row: QuantEstimate)
             f"(llama.cpp --n-gpu-layers {row.gpu_layers})"
         )
 
-    if row.max_context == 0:
+    if row.max_context == 0 and row.gpu_layers is None:
         lines.append("  max ctx    none - the weights alone do not fit")
+    elif row.gpu_layers is not None:
+        if row.max_context_offload is None:
+            lines.append(
+                "  max ctx    unknown for the offload split - pass --ram <GiB> "
+                "to include the host layers"
+            )
+        elif row.max_context_offload == 0:
+            lines.append(
+                "  max ctx    none - even with the split the weights do not fit "
+                "VRAM plus system RAM"
+            )
+        else:
+            suffix = ""
+            if row.max_context_offload > spec.context_length:
+                suffix = (
+                    f" (beyond the trained {_fmt_int(spec.context_length)}; needs RoPE scaling)"
+                )
+            lines.append(
+                f"  max ctx    {_fmt_int(row.max_context_offload)} tokens with the split{suffix}"
+            )
+            if row.max_context:
+                lines.append(
+                    f"             {_fmt_int(row.max_context)} tokens if every layer fit in VRAM"
+                )
     else:
         suffix = ""
         if row.context_beyond_trained:
@@ -454,6 +528,12 @@ def render_detail(spec: ModelSpec, assumptions: Assumptions, row: QuantEstimate)
         lines.append(
             f"  est tok/s  {_fmt_speed(row.tokens_per_sec):<8} "
             f"({assumptions.bandwidth_gbs:g} GB/s / {_gib(row.weights):.2f} GiB x 0.70 efficiency)"
+        )
+    if row.tokens_per_sec_offload is not None and assumptions.bandwidth_gbs:
+        lines.append(
+            f"  offl tok/s ~{_fmt_speed(row.tokens_per_sec_offload):<7} "
+            f"({row.gpu_layers}/{spec.layers} layers at {assumptions.bandwidth_gbs:g} GB/s VRAM, "
+            f"rest at {assumptions.effective_host_bandwidth_gbs:g} GB/s host RAM x 0.55)"
         )
     return "\n".join(lines)
 
@@ -520,6 +600,8 @@ def _assumptions_payload(assumptions: Assumptions) -> dict[str, Any]:
         "kv_bytes_per_element": assumptions.kv_bytes_per_element,
         "batch": assumptions.batch,
         "bandwidth_gbs": assumptions.bandwidth_gbs,
+        "host_bandwidth_gbs": assumptions.effective_host_bandwidth_gbs,
+        "ram_gib": assumptions.ram_gib,
         "overhead_gib_override": assumptions.overhead_gib,
         "ubatch": assumptions.ubatch,
         "overhead_model": OVERHEAD_MODEL,
@@ -552,7 +634,11 @@ def _row_payload(row: QuantEstimate, spec: ModelSpec) -> dict[str, Any]:
         "offload": offload,
         "max_context": row.max_context,
         "max_context_beyond_trained": row.context_beyond_trained,
+        "max_context_offload": row.max_context_offload,
         "tokens_per_sec": None if row.tokens_per_sec is None else round(row.tokens_per_sec, 2),
+        "tokens_per_sec_offload": (
+            None if row.tokens_per_sec_offload is None else round(row.tokens_per_sec_offload, 2)
+        ),
         "weights_measured": row.weights_measured,
     }
 
@@ -663,6 +749,8 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         batch=args.batch,
         bandwidth_gbs=args.bandwidth,
         overhead_gib=args.overhead,
+        host_bandwidth_gbs=args.host_bandwidth,
+        ram_gib=args.ram,
     )
 
     detected: str | None = None

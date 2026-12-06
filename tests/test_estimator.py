@@ -31,6 +31,8 @@ from gguf_fit.estimator import (
     kv_cache_bytes,
     kv_bytes_per_token,
     max_context,
+    max_context_offload,
+    partial_offload,
     runtime_overhead_bytes,
     weights_bytes,
 )
@@ -574,6 +576,137 @@ class TestOffload(unittest.TestCase):
         self.assertIsNone(row.gpu_layers)
 
 
+class TestOffloadSpeed(unittest.TestCase):
+    """Decode speed for a split model must reflect the host RAM bottle neck."""
+
+    def setUp(self):
+        self.spec = get_preset("qwen2.5-7b")
+
+    def _row(self, **kwargs):
+        return evaluate(self.spec, "Q4_K_M", Assumptions(vram_gib=4, ctx=8192, **kwargs))
+
+    def test_offload_speed_is_slower_than_the_vram_figure(self):
+        row = self._row(bandwidth_gbs=120)
+        self.assertIsNotNone(row.tokens_per_sec)
+        self.assertIsNotNone(row.tokens_per_sec_offload)
+        self.assertLess(row.tokens_per_sec_offload, row.tokens_per_sec / 2)
+
+    def test_offload_speed_combines_gpu_and_host_bandwidth(self):
+        row = self._row(bandwidth_gbs=120, host_bandwidth_gbs=50)
+        assert row.host_bytes is not None
+        gpu_bytes = row.total_bytes - row.host_bytes
+        expected = 1.0 / (
+            gpu_bytes / (120e9 * estimator.DECODE_EFFICIENCY)
+            + row.host_bytes / (50e9 * estimator.HOST_DECODE_EFFICIENCY)
+        )
+        self.assertAlmostEqual(row.tokens_per_sec_offload, expected, places=4)
+
+    def test_offload_speed_follows_host_bandwidth(self):
+        slow = self._row(bandwidth_gbs=120, host_bandwidth_gbs=25)
+        fast = self._row(bandwidth_gbs=120, host_bandwidth_gbs=100)
+        self.assertGreater(fast.tokens_per_sec_offload, slow.tokens_per_sec_offload)
+
+    def test_default_host_bandwidth_is_used_when_unset(self):
+        row = self._row(bandwidth_gbs=120)
+        assert row.host_bytes is not None
+        gpu_bytes = row.total_bytes - row.host_bytes
+        expected = 1.0 / (
+            gpu_bytes / (120e9 * estimator.DECODE_EFFICIENCY)
+            + row.host_bytes
+            / (estimator.DEFAULT_HOST_BANDWIDTH_GBS * 1e9 * estimator.HOST_DECODE_EFFICIENCY)
+        )
+        self.assertAlmostEqual(row.tokens_per_sec_offload, expected, places=4)
+
+    def test_no_offload_speed_without_bandwidth(self):
+        self.assertIsNone(self._row().tokens_per_sec_offload)
+
+    def test_no_offload_speed_when_the_model_fits_vram(self):
+        row = evaluate(self.spec, "Q4_K_M", Assumptions(vram_gib=24, bandwidth_gbs=120))
+        self.assertIsNone(row.gpu_layers)
+        self.assertIsNone(row.tokens_per_sec_offload)
+
+    def test_pure_cpu_row_has_no_speed_estimate(self):
+        row = self._row(bandwidth_gbs=120)
+        cpu = evaluate(self.spec, "Q4_K_M", Assumptions(vram_gib=0.1, ctx=8192, bandwidth_gbs=120))
+        self.assertEqual(cpu.gpu_layers, 0)
+        self.assertIsNone(cpu.tokens_per_sec_offload)
+        self.assertGreater(row.tokens_per_sec_offload, 0)
+
+
+class TestOffloadContext(unittest.TestCase):
+    """The OOM rows get a real max context once system RAM is known."""
+
+    def setUp(self):
+        self.spec = get_preset("qwen2.5-7b")
+
+    def test_unknown_without_ram(self):
+        row = evaluate(self.spec, "F16", Assumptions(vram_gib=8, ctx=8192))
+        self.assertEqual(row.max_context, 0)
+        self.assertIsNone(row.max_context_offload)
+
+    def test_reported_with_ram(self):
+        row = evaluate(self.spec, "F16", Assumptions(vram_gib=8, ctx=8192, ram_gib=32))
+        self.assertEqual(row.max_context, 0)
+        self.assertIsNotNone(row.max_context_offload)
+        self.assertGreater(row.max_context_offload, 0)
+
+    def test_grows_with_ram(self):
+        small = max_context_offload(self.spec, "F16", Assumptions(vram_gib=8, ram_gib=16))
+        large = max_context_offload(self.spec, "F16", Assumptions(vram_gib=8, ram_gib=64))
+        self.assertLess(small, large)
+
+    def test_grows_with_vram(self):
+        small = max_context_offload(self.spec, "F16", Assumptions(vram_gib=6, ram_gib=32))
+        large = max_context_offload(self.spec, "F16", Assumptions(vram_gib=12, ram_gib=32))
+        self.assertGreater(large, small)
+
+    def test_zero_when_the_weights_do_not_fit_ram_either(self):
+        heavy = get_preset("llama3.3-70b")
+        limit = max_context_offload(heavy, "F16", Assumptions(vram_gib=8, ram_gib=8))
+        self.assertEqual(limit, 0)
+
+    def test_limit_respects_vram_and_ram(self):
+        assumptions = Assumptions(vram_gib=8, ram_gib=32, ctx=8192)
+        limit = max_context_offload(self.spec, "F16", assumptions)
+        self.assertGreater(limit, 0)
+        weight = weights_bytes(self.spec, "F16")
+        kv = kv_cache_bytes(self.spec, limit, assumptions.kv_quant, assumptions.batch)
+        scratch = runtime_overhead_bytes(
+            self.spec, limit, assumptions.ubatch, assumptions.overhead_gib
+        )
+        offload = partial_offload(self.spec, weight, kv, scratch, assumptions)
+        self.assertIsNotNone(offload)
+        gpu_layers, host_bytes = offload
+        self.assertGreaterEqual(gpu_layers, 1)
+        self.assertLessEqual(host_bytes, assumptions.ram_budget_bytes)
+        self.assertLessEqual(weight + kv + scratch - host_bytes, assumptions.budget_bytes)
+
+    def test_limit_is_capped(self):
+        self.assertEqual(
+            max_context_offload(self.spec, "Q2_K", Assumptions(vram_gib=1024, ram_gib=4096)),
+            MAX_CONTEXT_CAP,
+        )
+
+    def test_offload_context_beyond_trained_is_flagged_in_json_terms(self):
+        row = evaluate(self.spec, "F16", Assumptions(vram_gib=8, ctx=8192, ram_gib=32))
+        assert row.max_context_offload is not None
+        self.assertGreater(row.max_context_offload, self.spec.context_length)
+
+    def test_assumptions_validate_ram_and_host_bandwidth(self):
+        with self.assertRaises(ValueError):
+            Assumptions(vram_gib=8, ram_gib=0)
+        with self.assertRaises(ValueError):
+            Assumptions(vram_gib=8, ram_gib=-1)
+        with self.assertRaises(ValueError):
+            Assumptions(vram_gib=8, host_bandwidth_gbs=0)
+        self.assertEqual(Assumptions(vram_gib=8, ram_gib=32).ram_bytes, 32 * GB)
+        self.assertEqual(
+            Assumptions(vram_gib=8, ram_gib=32, headroom=0.08).ram_budget_bytes,
+            int(32 * GB * 0.92),
+        )
+        self.assertIsNone(Assumptions(vram_gib=8).ram_budget_bytes)
+
+
 class TestPresets(unittest.TestCase):
     def test_lookup_and_aliases(self):
         self.assertEqual(get_preset("qwen2.5-7b").name, "qwen2.5-7b")
@@ -1095,6 +1228,73 @@ class TestCLI(GGUFTestCase):
         payload = json.loads(out)
         self.assertEqual(len(payload["quants"]), 1)
         self.assertEqual(payload["quants"][0]["quant"], "Q4_K_M")
+
+    def test_table_marks_offload_speed_as_ram(self):
+        code, out, _ = self.run_cli(["--preset", "qwen2.5-7b", "--vram", "8", "--bandwidth", "120"])
+        self.assertEqual(code, 0)
+        self.assertIn("(ram)", out)
+        self.assertIn("host RAM", out)
+
+    def test_table_offload_speed_differs_from_vram_speed(self):
+        code, out, _ = self.run_cli(
+            ["--preset", "qwen2.5-7b", "--vram", "8", "--bandwidth", "120", "--json"]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        f16 = next(item for item in payload["quants"] if item["quant"] == "F16")
+        self.assertLess(f16["tokens_per_sec_offload"], f16["tokens_per_sec"])
+        self.assertEqual(
+            payload["assumptions"]["host_bandwidth_gbs"], estimator.DEFAULT_HOST_BANDWIDTH_GBS
+        )
+
+    def test_table_offload_context_with_ram(self):
+        code, out, _ = self.run_cli(
+            ["--preset", "qwen2.5-7b", "--vram", "8", "--ram", "32", "--json"]
+        )
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        f16 = next(item for item in payload["quants"] if item["quant"] == "F16")
+        self.assertEqual(f16["max_context"], 0)
+        self.assertGreater(f16["max_context_offload"], 0)
+        self.assertEqual(payload["assumptions"]["ram_gib"], 32)
+
+    def test_table_asks_for_ram_when_rows_are_offloaded(self):
+        code, out, _ = self.run_cli(["--preset", "qwen2.5-7b", "--vram", "8"])
+        self.assertEqual(code, 0)
+        self.assertIn("needs --ram", out)
+        self.assertIn("offload", out)
+
+    def test_detail_shows_split_speed(self):
+        code, out, _ = self.run_cli(
+            [
+                "--preset",
+                "qwen2.5-7b",
+                "--vram",
+                "4",
+                "--quant",
+                "Q4_K_M",
+                "--bandwidth",
+                "120",
+                "--host-bandwidth",
+                "25",
+                "--ram",
+                "32",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("offl tok/s", out)
+        self.assertIn("25 GB/s host RAM", out)
+        self.assertIn("tokens with the split", out)
+
+    def test_detail_without_ram_says_offload_context_unknown(self):
+        code, out, _ = self.run_cli(["--preset", "qwen2.5-7b", "--vram", "8", "--quant", "F16"])
+        self.assertEqual(code, 0)
+        self.assertIn("pass --ram", out)
+
+    def test_negative_ram_is_rejected(self):
+        code, _, err = self.run_cli(["--preset", "qwen2.5-7b", "--vram", "8", "--ram", "-1"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("must be positive", err)
 
     def test_list_presets(self):
         code, out, _ = self.run_cli(["--list-presets"])

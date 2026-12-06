@@ -9,29 +9,31 @@ downloading it. `gguf-fit` estimates the weights at every common llama.cpp
 quantization, the exact KV cache for grouped-query and multi-query attention
 models, and the runtime scratch on top, then shows what fits your GPU or your
 Mac's unified memory, how much context is left over, and — when the model is too
-big — how many layers fit in VRAM and how much the rest needs in system RAM.
+big — how many layers fit in VRAM, how much the rest needs in system RAM, and how
+slow the split will be compared with a model that fits whole.
 
 ```console
-$ gguf-fit --preset qwen2.5-7b --vram 8 --bandwidth 120
-gguf-fit 0.1.1
+$ gguf-fit --preset qwen2.5-7b --vram 8 --bandwidth 120 --ram 32
+gguf-fit 0.1.2
 model    Qwen2.5-7B | 7.62B params | 28 layers | 4 KV heads x 128 | trained ctx 32,768
 budget   7.36 GiB of 8.00 GiB (8% headroom) | ctx 8,192 | KV fp16 | batch 1
 
-quant     weights  kv cache   scratch      total  status  offload  max ctx  tok/s
-F16     14.19 GiB  0.44 GiB  0.67 GiB  15.29 GiB     OOM    13/28        -    5.5
-Q8_0     7.54 GiB  0.44 GiB  0.67 GiB   8.64 GiB     OOM    24/28        -   10.4
-Q6_K     5.82 GiB  0.44 GiB  0.67 GiB   6.92 GiB     FIT        -   15,872   13.4
-Q5_K_M   5.05 GiB  0.44 GiB  0.67 GiB   6.15 GiB     FIT        -   29,952   15.5
-Q5_K_S   5.00 GiB  0.44 GiB  0.67 GiB   6.10 GiB     FIT        -   30,720   15.7
-Q4_K_M   4.45 GiB  0.44 GiB  0.67 GiB   5.55 GiB     FIT        -  40,704*   17.6
-Q4_K_S   4.24 GiB  0.44 GiB  0.67 GiB   5.35 GiB     FIT        -  44,544*   18.4
-Q4_0     4.24 GiB  0.44 GiB  0.67 GiB   5.35 GiB     FIT        -  44,544*   18.4
-Q3_K_M   3.70 GiB  0.44 GiB  0.67 GiB   4.81 GiB     FIT        -  54,272*   21.1
-Q3_K_S   3.41 GiB  0.44 GiB  0.67 GiB   4.51 GiB     FIT        -  59,648*   23.0
-Q2_K     3.00 GiB  0.44 GiB  0.67 GiB   4.10 GiB     FIT        -  67,072*   26.1
+quant     weights  kv cache   scratch      total  status  offload         max ctx       tok/s
+F16     14.19 GiB  0.44 GiB  0.67 GiB  15.29 GiB     OOM    13/28  377,600 (ram)*  ~2.4 (ram)
+Q8_0     7.54 GiB  0.44 GiB  0.67 GiB   8.64 GiB     OOM    24/28  498,688 (ram)*  ~6.7 (ram)
+Q6_K     5.82 GiB  0.44 GiB  0.67 GiB   6.92 GiB     FIT        -          15,872        13.4
+Q5_K_M   5.05 GiB  0.44 GiB  0.67 GiB   6.15 GiB     FIT        -          29,952        15.5
+Q5_K_S   5.00 GiB  0.44 GiB  0.67 GiB   6.10 GiB     FIT        -          30,720        15.7
+Q4_K_M   4.45 GiB  0.44 GiB  0.67 GiB   5.55 GiB     FIT        -         40,704*        17.6
+Q4_K_S   4.24 GiB  0.44 GiB  0.67 GiB   5.35 GiB     FIT        -         44,544*        18.4
+Q4_0     4.24 GiB  0.44 GiB  0.67 GiB   5.35 GiB     FIT        -         44,544*        18.4
+Q3_K_M   3.70 GiB  0.44 GiB  0.67 GiB   4.81 GiB     FIT        -         54,272*        21.1
+Q3_K_S   3.41 GiB  0.44 GiB  0.67 GiB   4.51 GiB     FIT        -         59,648*        23.0
+Q2_K     3.00 GiB  0.44 GiB  0.67 GiB   4.10 GiB     FIT        -         67,072*        26.1
 
 * max ctx is beyond the trained context; it needs RoPE scaling, not memory
 offload   layers that fit in VRAM; the rest runs from host RAM (llama.cpp --n-gpu-layers)
+tok/s     rows marked (ram) are split: VRAM layers at --bandwidth, the rest at 50 GB/s host RAM (override with --host-bandwidth), so they are far slower than the fully-in-VRAM figure
 best     Q6_K - 5.82 GiB weights, 0.44 GiB of the budget left
 ```
 
@@ -103,7 +105,7 @@ gguf-fit --preset qwen2.5-7b --vram 24 --ctx 32768 --quant Q4_K_M --bandwidth 27
 
 ```console
 $ gguf-fit --preset qwen2.5-7b --vram 24 --ctx 32768 --quant Q4_K_M --bandwidth 273
-gguf-fit 0.1.1
+gguf-fit 0.1.2
 model    Qwen2.5-7B | 7.62B params | 28 layers | 4 KV heads x 128 | trained ctx 32,768
 quant    Q4_K_M | 4.76 bits/weight | 4-bit K-quant, mixed - the usual default
 
@@ -123,7 +125,7 @@ quant    Q4_K_M | 4.76 bits/weight | 4-bit K-quant, mixed - the usual default
 
 ```console
 $ gguf-fit --list-presets
-gguf-fit 0.1.1 - 20 built-in presets
+gguf-fit 0.1.2 - 20 built-in presets
 
 name              params  layers  KV heads x dim  trained ctx
 qwen2.5-0.5b       0.49B      24          2 x 64       32,768
@@ -248,11 +250,18 @@ gguf-fit --preset qwen2.5-7b --vram 8 --overhead 1.2
 `max ctx` is the largest context whose total still fits, found by bisection and
 rounded down to 256 tokens, capped at 1,048,576. A `*` means the hardware could go
 further than the model was trained for — that needs RoPE scaling, not memory.
+For a row that only runs with layers left in RAM, `max ctx` is that split's limit
+and is marked `(ram)`: with `--ram <GiB>` it is grown until the GPU layers fill the
+VRAM budget or the host layers fill system RAM, whichever comes first.
 
 `tok/s` (with `--bandwidth`) is a decode-speed ceiling:
 `bandwidth / weights x 0.70`, the share of peak bandwidth llama.cpp typically
 reaches while reading the weights of every token. Prompt processing is
-compute-bound and much faster.
+compute-bound and much faster. A row that runs split between VRAM and system RAM
+cannot reach that ceiling — every token also reads the host part over a much
+slower bus — so it shows `~X.X (ram)` instead, computed from the GPU part at
+`--bandwidth` and the host part at `--host-bandwidth` (50 GB/s by default, a
+dual-channel DDR4/DDR5 desktop class).
 
 ### Partial offload: what fits when the whole model does not
 
@@ -261,11 +270,12 @@ A model that does not fit in VRAM is not the end of the question. `llama.cpp
 which is how a 7B Q4 fits an 8 GB card and a 27B fits a 24 GB one. For every
 quantization marked `OOM` in the table, the `offload` column shows how many of
 the model's layers fit in the VRAM budget after `--headroom`, and the detail view
-spells out the host RAM the remaining layers need:
+spells out the host RAM the remaining layers need, the context the split can
+reach (`--ram`), and the decode speed you should expect from it:
 
 ```console
-$ gguf-fit --preset qwen2.5-7b --vram 4 --ctx 8192 --quant Q4_K_M
-gguf-fit 0.1.1
+$ gguf-fit --preset qwen2.5-7b --vram 4 --ctx 8192 --quant Q4_K_M --bandwidth 120 --ram 16
+gguf-fit 0.1.2
 model    Qwen2.5-7B | 7.62B params | 28 layers | 4 KV heads x 128 | trained ctx 32,768
 quant    Q4_K_M | 4.76 bits/weight | 4-bit K-quant, mixed - the usual default
 
@@ -278,16 +288,19 @@ quant    Q4_K_M | 4.76 bits/weight | 4-bit K-quant, mixed - the usual default
   budget     3.68 GiB of 4.00 GiB (8% headroom) | ctx 8,192 | KV fp16 | batch 1
   verdict    OOM      over budget by 1.87 GiB
   offload    19/28 layers in VRAM (3.66 GiB), 1.89 GiB in host RAM (llama.cpp --n-gpu-layers 19)
-  max ctx    none - the weights alone do not fit
+  max ctx    230,912 tokens with the offload split (beyond the trained 32,768; needs RoPE scaling)
+  est tok/s  17.6     (120 GB/s / 4.45 GiB x 0.70 efficiency)
+  offl tok/s ~8.3     (19/28 layers at 120 GB/s VRAM, rest at 50 GB/s host RAM x 0.55)
 ```
 
 The split treats weights, KV cache and scratch as spread evenly over the
 `layers + 1` blocks (the extra block is the input embedding / output head, which
 stays on the host). `offload` depends on `--ctx` as well as `--vram`: a longer
-context puts more KV cache on the GPU, so fewer layers fit. It is an estimate of
-what fits, not a promise of speed — layers left in RAM are read over PCIe on
-every token and halve decode speed or worse. Prefer the quant whose full model
-fits; use the offload number to judge how close you are.
+context puts more KV cache on the GPU, so fewer layers fit. `est tok/s` is the
+fully-in-VRAM ceiling and is not what an offloaded run reaches; `offl tok/s` adds
+the host part at `--host-bandwidth`, and it is closer to reality the more layers
+stay in RAM. Prefer the quant whose full model fits; use the offload number to
+judge how close you are.
 
 ## Reading a local `.gguf`
 
@@ -301,7 +314,7 @@ file     stories15M-q4_0.gguf
          GGUF v3 | 0.02 GB on disk | 24.4M params | 0.02 GiB in tensors (6.01 bits/weight)
          tensor types Q8_0 53%, Q4_0 47%, F32 0% | detected Q4_0
 
-gguf-fit 0.1.1
+gguf-fit 0.1.2
 model    llama | 24.4M params | 6 layers | 6 KV heads x 48 | trained ctx 128
 note     weights from stories15M-q4_0.gguf
 quant    Q4_0 | 6.01 bits/weight | legacy 4-bit
@@ -351,7 +364,7 @@ sizing script:
 ```json
 {
   "tool": "gguf-fit",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "model": {
     "name": "qwen2.5-7b",
     "source": "preset",
@@ -378,6 +391,8 @@ sizing script:
     "kv_bytes_per_element": 2.0,
     "batch": 1,
     "bandwidth_gbs": null,
+    "host_bandwidth_gbs": 50.0,
+    "ram_gib": null,
     "overhead_gib_override": null,
     "ubatch": 512,
     "overhead_model": "heuristic-v1"
@@ -398,7 +413,9 @@ sizing script:
       "offload": null,
       "max_context": 306944,
       "max_context_beyond_trained": true,
+      "max_context_offload": null,
       "tokens_per_sec": null,
+      "tokens_per_sec_offload": null,
       "weights_measured": false
     }
   ],
@@ -410,7 +427,7 @@ That is complete output for `gguf-fit --preset qwen2.5-7b --vram 24 --quant Q4_K
 without `--quant` the `quants` array holds one object per quantization, and with
 `--gguf` a `file` object is added with the measured sizes, tensor type mix and any
 warnings. When a row does not fit VRAM, `offload` carries the partial result
-instead of `null`:
+instead of `null`, and the row's speed and context fields describe the split:
 
 ```json
 "offload": {
@@ -420,8 +437,18 @@ instead of `null`:
   "gpu_gib": 3.6643,
   "host_bytes": 2028426810,
   "host_gib": 1.8891
-}
+},
+"max_context": 0,
+"max_context_offload": 230912,
+"tokens_per_sec": 17.58,
+"tokens_per_sec_offload": 8.29
 ```
+
+`tokens_per_sec` is still the fully-in-VRAM ceiling; `tokens_per_sec_offload` is
+the split estimate (present only with `--bandwidth`). `max_context_offload` is
+`null` unless `--ram` was given, and 0 when even VRAM plus RAM cannot hold the
+weights. `assumptions.host_bandwidth_gbs` reports the value actually used (the
+50 GB/s default when `--host-bandwidth` is omitted).
 
 ## Options
 
@@ -438,6 +465,8 @@ instead of `null`:
 | `--batch N` | parallel sequences sharing the KV cache (default 1) |
 | `--headroom PCT` | memory reserved for driver/OS (default 8) |
 | `--bandwidth GBPS` | memory bandwidth, adds the `tok/s` estimate |
+| `--host-bandwidth GBPS` | system RAM bandwidth for layers left in RAM (default 50) |
+| `--ram GB` | system RAM in GiB, adds the split's `max ctx` for offloaded rows |
 | `--overhead GB` | fixed runtime overhead instead of the heuristic |
 | `--layers N`, `--kv-heads N`, `--head-dim N` | override the geometry |
 | `--trained-ctx TOKENS` | override the trained context length |
@@ -485,9 +514,13 @@ It needs network access to huggingface.co; the unit tests never do.
   `--kv-heads` and `--head-dim`, or use `--gguf`. The scratch heuristic uses the
   dense `intermediate_size`, so it overestimates the compute buffer for an MoE
   whose active experts are much narrower than that.
-* **Partial offload is a memory estimate, not a speed one.** It says how many
-  layers fit in VRAM; it does not model the PCIe traffic of the layers left in
-  RAM, which is what makes them slow.
+* **Partial offload speed and context.** The split estimate puts the GPU layers
+  on `--bandwidth` and the host layers on `--host-bandwidth` (50 GB/s by default);
+  real machines vary with the DDR generation, channel count and PCIe generation,
+  so pass your own `--host-bandwidth`. The `max ctx (ram)` figure assumes the KV
+  cache and scratch are spread over the layers like the weights, and that system
+  RAM behaves as one pool; other programs sharing that RAM are only covered by the
+  headroom reserve (`--headroom`).
 * **MLA** (DeepSeek V2/V3) compresses K/V into a latent vector; this tool's KV
   formula does not model it and will overestimate the cache.
 * Hybrid or recurrent layers (Mamba-style) and multimodal towers are not modeled;
@@ -506,9 +539,10 @@ ruff format --check .
 ```
 
 The suite covers the bits-per-weight math, GQA/MQA and sliding-window KV cache,
-all three verdicts, partial offload, maximum-context bisection, JSON and table
-rendering, error paths, and a synthetic GGUF writer that exercises the header
-reader (including truncated and malformed files). No network access is needed.
+all three verdicts, partial offload, the split decode speed and offload context
+limits, maximum-context bisection, JSON and table rendering, error paths, and a
+synthetic GGUF writer that exercises the header reader (including truncated and
+malformed files). No network access is needed.
 
 `scripts/accuracy.py` is the one network-dependent check: it compares the
 documented estimates with the published GGUF file sizes (see

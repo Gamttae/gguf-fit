@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gguf-fit"
-version = "0.1.1"
+version = "0.1.2"
 description = "Estimate GGUF weights, KV cache and runtime memory, and see which quants fit your VRAM"
 readme = "README.md"
 requires-python = ">=3.9"
